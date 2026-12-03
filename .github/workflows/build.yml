@@ -1,0 +1,135 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream Verible release tag (for example v0.0-4306-g230db676)"
+        required: true
+        type: string
+      latest:
+        description: "Mark this release as the repository latest"
+        required: false
+        type: boolean
+        default: true
+      targets:
+        description: "Ubuntu images to package"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - 24.04
+          - 26.04
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        run: |
+          case "${{ inputs.targets }}" in
+            all)
+              matrix='{"include":[{"runs-on":"ubuntu-24.04","ubuntu":"24.04"},{"runs-on":"ubuntu-26.04","ubuntu":"26.04"}]}'
+              ;;
+            24.04)
+              matrix='{"include":[{"runs-on":"ubuntu-24.04","ubuntu":"24.04"}]}'
+              ;;
+            26.04)
+              matrix='{"include":[{"runs-on":"ubuntu-26.04","ubuntu":"26.04"}]}'
+              ;;
+            *)
+              echo "unknown targets=${{ inputs.targets }}" >&2
+              exit 1
+              ;;
+          esac
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 20
+    steps:
+      - name: Download upstream static build
+        run: |
+          set -euo pipefail
+          tag="${{ inputs.tag }}"
+          asset="verible-${tag}-linux-static-x86_64.tar.gz"
+          url="https://github.com/chipsalliance/verible/releases/download/${tag}/${asset}"
+          curl -fsSL -o upstream.tar.gz "$url"
+          rm -rf dist
+          mkdir -p dist
+          tar -xzf upstream.tar.gz -C dist --strip-components=1
+          test -x dist/bin/verible-verilog-lint
+          test -x dist/bin/verible-verilog-format
+          dist/bin/verible-verilog-lint --version | tee "version-${{ matrix.ubuntu }}.txt"
+          grep -F "$tag" "version-${{ matrix.ubuntu }}.txt"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          asset="verible-ubuntu-${{ matrix.ubuntu }}.tar.gz"
+          tar -C dist -czf "$asset" .
+          tar -tzf "$asset" | grep -qx 'bin/verible-verilog-lint'
+
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: verible-ubuntu-${{ matrix.ubuntu }}.tar.gz
+          path: verible-ubuntu-${{ matrix.ubuntu }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-26.04
+    if: ${{ always() && !cancelled() }}
+    permissions:
+      contents: write
+    steps:
+      - name: Download assets
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: verible-ubuntu-*
+          merge-multiple: true
+
+      - name: Verify at least one tarball
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(verible-ubuntu-*.tar.gz)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No verible-ubuntu-*.tar.gz artifacts were produced" >&2
+            exit 1
+          fi
+          ls -la "${files[@]}"
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          make_latest: ${{ inputs.latest }}
+          files: verible-ubuntu-*.tar.gz
+          fail_on_unmatched_files: false
+          body: |
+            Prebuilt Verible ${{ inputs.tag }} for GitHub-hosted Ubuntu runners.
+
+            | Asset | Runner |
+            |-------|--------|
+            | `verible-ubuntu-26.04.tar.gz` | `ubuntu-26.04` / `ubuntu-latest` (while latest is 26.04) |
+            | `verible-ubuntu-24.04.tar.gz` | `ubuntu-24.04` |
+
+            Source: https://github.com/chipsalliance/verible/releases/tag/${{ inputs.tag }}
+
+            Both assets are the upstream `linux-static-x86_64` build, checked on that runner.
+            Archive layout: `bin/verible-verilog-*`.
+
+            [`daxzio/setup-verible`](https://github.com/daxzio/setup-verible) picks the asset for the runner automatically.
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
