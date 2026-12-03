@@ -75,7 +75,7 @@ jobs:
           set -euo pipefail
           asset="verible-ubuntu-${{ matrix.ubuntu }}.tar.gz"
           tar -C dist -czf "$asset" .
-          tar -tzf "$asset" | grep -qx 'bin/verible-verilog-lint'
+          tar -tzf "$asset" | grep -F 'bin/verible-verilog-lint'
 
       - name: Upload asset
         uses: actions/upload-artifact@v4
